@@ -1,0 +1,3 @@
+output/
+# GGUF model weights (~23 GB): download from https://huggingface.co/rodrigomt/s2-pro-gguf
+models/

@@ -1,0 +1,186 @@
+diff --git a/include/s2_model.h b/include/s2_model.h
+index eb36a6e..0a9defe 100644
+--- a/include/s2_model.h
++++ b/include/s2_model.h
+@@ -130,6 +130,12 @@ public:
+ 
+     const ModelHParams & hparams() const { return hparams_; }
+ 
++    // GPU fast path for hybrid CUDA placement, where the tied embedding table stays on the CPU:
++    // computes main logits on the GPU only for token ids [lo, hi] (the rest are returned as -inf),
++    // and mirrors the small CPU-only tensors used every step (final norm, fast embeddings) on the GPU.
++    // Disable with S2_GPU_HEAD=0 / S2_GPU_FAST_EMB=0. Returns false if not applicable.
++    bool enable_gpu_logit_head(int32_t lo, int32_t hi);
++
+     ModelWeights   weights_;
+ 
+ private:
+@@ -152,6 +158,14 @@ private:
+ 
+     std::unordered_set<ggml_tensor *> weight_tensor_set_;
+ 
++    ggml_context *        head_ctx_      = nullptr;
++    ggml_backend_buffer_t head_buf_      = nullptr;
++    ggml_tensor *         head_w_        = nullptr;  // embeddings rows [head_lo_, head_hi_] on GPU
++    ggml_tensor *         head_norm_     = nullptr;  // GPU copy of norm.weight
++    ggml_tensor *         fast_emb_gpu_  = nullptr;  // F32 GPU copy of fast_embeddings.weight
++    int32_t               head_lo_       = 0;
++    int32_t               head_hi_       = -1;
++    bool                  head_tried_    = false;
+ };
+ 
+ }
+diff --git a/src/s2_generate.cpp b/src/s2_generate.cpp
+index 6ee4c83..a6ab388 100755
+--- a/src/s2_generate.cpp
++++ b/src/s2_generate.cpp
+@@ -47,6 +47,13 @@ GenerateResult generate(
+     if (params.verbose && log_enabled(LogLevel::Info)) {
+         std::cout << "[Generate] Prefilling " << prompt.cols << " tokens..." << std::endl;
+     }
++    // Only semantic tokens and <|im_end|> can ever be sampled (see sem_mask), so the GPU only
++    // needs to produce logits for that id range.
++    if (im_end_id >= 0) {
++        model.enable_gpu_logit_head(std::min(im_end_id, sem_begin), std::max(im_end_id, sem_end));
++    } else {
++        model.enable_gpu_logit_head(sem_begin, sem_end);
++    }
+     const auto prefill_t0 = std::chrono::steady_clock::now();
+     if (!model.prefill_fast(prompt_tm, prompt.cols, params.n_threads, state)) {
+         std::cerr << "[Generate] Prefill failed." << std::endl;
+diff --git a/src/s2_model.cpp b/src/s2_model.cpp
+index 9ced623..6f71953 100755
+--- a/src/s2_model.cpp
++++ b/src/s2_model.cpp
+@@ -6,6 +6,8 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
++#include <cstdlib>
++#include <limits>
+ #include <string>
+ #include <algorithm>
+ #include <stdexcept>
+@@ -190,6 +192,8 @@ SlowARModel::~SlowARModel() {
+     if (sched_)          ggml_backend_sched_free(sched_);
+ 
+     if (kv_buf_) ggml_backend_buffer_free(kv_buf_);
++    if (head_buf_) ggml_backend_buffer_free(head_buf_);
++    if (head_ctx_) ggml_free(head_ctx_);
+     free_backend_buffers(weights_.model_bufs_gpu);
+     free_backend_buffers(weights_.model_bufs_cpu);
+ 
+@@ -852,6 +856,69 @@ bool SlowARModel::prefill(const std::vector<int32_t> & flat_tokens, int32_t n_to
+     return true;
+ }
+ 
++static bool s2_env_disabled(const char * name) {
++    const char * v = std::getenv(name);
++    return v != nullptr && std::strcmp(v, "0") == 0;
++}
++
++bool SlowARModel::enable_gpu_logit_head(int32_t lo, int32_t hi) {
++    if (head_tried_) {
++        return head_w_ != nullptr && lo >= head_lo_ && hi <= head_hi_;
++    }
++    head_tried_ = true;
++
++    ggml_tensor * emb = weights_.embeddings;
++    if (!backend_gpu_ || n_gpu_layers_ < hparams_.block_count || !emb || !emb->buffer ||
++        !ggml_backend_buffer_is_host(emb->buffer) || s2_env_disabled("S2_GPU_HEAD")) {
++        return false;
++    }
++    lo = std::max<int32_t>(0, lo);
++    hi = std::min<int32_t>(hi, static_cast<int32_t>(emb->ne[1]) - 1);
++    if (hi < lo) return false;
++    const int64_t rows = static_cast<int64_t>(hi) - lo + 1;
++
++    ggml_tensor * norm = weights_.norm;
++    const bool copy_norm = norm && norm->buffer && ggml_backend_buffer_is_host(norm->buffer);
++    ggml_tensor * fe = weights_.fast_embeddings;
++    const bool copy_fe = fe && fe->buffer && ggml_backend_buffer_is_host(fe->buffer) &&
++                         ggml_get_type_traits(fe->type)->to_float != nullptr &&
++                         !s2_env_disabled("S2_GPU_FAST_EMB");
++
++    ggml_init_params p = { 4 * ggml_tensor_overhead(), nullptr, true };
++    head_ctx_ = ggml_init(p);
++    if (!head_ctx_) return false;
++    head_w_ = ggml_new_tensor_2d(head_ctx_, emb->type, emb->ne[0], rows);
++    if (copy_norm) head_norm_ = ggml_dup_tensor(head_ctx_, norm);
++    if (copy_fe) fast_emb_gpu_ = ggml_new_tensor_2d(head_ctx_, GGML_TYPE_F32, fe->ne[0], fe->ne[1]);
++
++    head_buf_ = ggml_backend_alloc_ctx_tensors(head_ctx_, backend_gpu_);
++    if (!head_buf_) {
++        ggml_free(head_ctx_);
++        head_ctx_ = nullptr;
++        head_w_ = head_norm_ = fast_emb_gpu_ = nullptr;
++        S2_LOG_INFO_STREAM("[Model] GPU logit head: allocation failed, using CPU logits." << std::endl);
++        return false;
++    }
++
++    ggml_backend_tensor_set(head_w_, static_cast<const char *>(emb->data) + static_cast<size_t>(lo) * emb->nb[1],
++                            0, static_cast<size_t>(rows) * emb->nb[1]);
++    if (head_norm_) {
++        ggml_backend_tensor_set(head_norm_, norm->data, 0, ggml_nbytes(norm));
++    }
++    if (fast_emb_gpu_) {
++        const int64_t n = ggml_nelements(fe);
++        std::vector<float> tmp(static_cast<size_t>(n));
++        ggml_get_type_traits(fe->type)->to_float(fe->data, tmp.data(), n);
++        ggml_backend_tensor_set(fast_emb_gpu_, tmp.data(), 0, static_cast<size_t>(n) * sizeof(float));
++    }
++    head_lo_ = lo;
++    head_hi_ = hi;
++    S2_LOG_INFO_STREAM("[Model] GPU logit head: token ids " << lo << ".." << hi << " (" << rows << " rows, "
++              << (ggml_backend_buffer_get_size(head_buf_) / 1024.0 / 1024.0) << " MB incl. norm"
++              << (fast_emb_gpu_ ? " + fast embeddings" : "") << ")" << std::endl);
++    return true;
++}
++
+ bool SlowARModel::step(const std::vector<int32_t> & flat_tokens, int32_t n_threads,
+                        StepResult & result) {
+     return eval_cached(flat_tokens, 1, n_threads, result);
+@@ -1049,13 +1116,16 @@ bool SlowARModel::eval_cached(const std::vector<int32_t> & flat_tokens,
+         x = ggml_add(ctx0, h, ff_out);
+     }
+ 
+-    ggml_tensor * slow_out  = rms_norm_weighted(ctx0, x, weights_.norm, hparams_.rms_norm_eps);
++    ggml_tensor * slow_out  = rms_norm_weighted(ctx0, x, head_norm_ ? head_norm_ : weights_.norm,
++                                                hparams_.rms_norm_eps);
+     ggml_tensor * slow_cont = ggml_cont(ctx0, slow_out);
+     ggml_tensor * hidden_last = ggml_cpy(ctx0,
+         last_token_view(ctx0, slow_cont, n_tokens),
+         ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, dim, 1));
+ 
+-    ggml_tensor * logits = mul_mat_checked(ctx0, weights_.embeddings, hidden_last, "mul_mat:logits");
++    ggml_tensor * logits = head_w_
++        ? mul_mat_checked(ctx0, head_w_, hidden_last, "mul_mat:logits_head")
++        : mul_mat_checked(ctx0, weights_.embeddings, hidden_last, "mul_mat:logits");
+     ggml_build_forward_expand(gf, logits);
+ 
+     ggml_backend_cpu_set_n_threads(backend_cpu_, resolve_n_threads(n_threads));
+@@ -1088,7 +1158,13 @@ bool SlowARModel::eval_cached(const std::vector<int32_t> & flat_tokens,
+     result.hidden.resize(dim);
+     result.logits.resize(hparams_.vocab_size);
+     ggml_backend_tensor_get(hidden_last, result.hidden.data(), 0, dim * sizeof(float));
+-    ggml_backend_tensor_get(logits,      result.logits.data(), 0, hparams_.vocab_size * sizeof(float));
++    if (head_w_) {
++        std::fill(result.logits.begin(), result.logits.end(), -std::numeric_limits<float>::infinity());
++        ggml_backend_tensor_get(logits, result.logits.data() + head_lo_, 0,
++                                static_cast<size_t>(head_hi_ - head_lo_ + 1) * sizeof(float));
++    } else {
++        ggml_backend_tensor_get(logits, result.logits.data(), 0, hparams_.vocab_size * sizeof(float));
++    }
+ 
+     ggml_backend_sched_reset(sched_);
+     ggml_free(ctx0);
+@@ -1149,7 +1225,8 @@ bool SlowARModel::fast_decode(const std::vector<float> & hidden_in,
+     ggml_tensor * prefix_ids = nullptr;
+     if (!prefix_tokens.empty()) {
+         prefix_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t)prefix_tokens.size());
+-        ggml_tensor * prefix_emb = ggml_get_rows(ctx0, weights_.fast_embeddings, prefix_ids);
++        ggml_tensor * prefix_emb = ggml_get_rows(ctx0, fast_emb_gpu_ ? fast_emb_gpu_ : weights_.fast_embeddings,
++                                                 prefix_ids);
+         if (prefix_emb->type != GGML_TYPE_F32) {
+             prefix_emb = ggml_cast(ctx0, prefix_emb, GGML_TYPE_F32);
+         }

@@ -1,0 +1,6 @@
+# Keep the build context small and free of submodule .git pointers (they dangle inside the build).
+**/.git
+models/
+output/
+voices/
+intro/
