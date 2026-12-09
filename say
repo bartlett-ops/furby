@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Stream S2-Pro speech straight to the speakers: say "text"  (or: echo text | say)
+# Also save it: say --save out.wav "text"  (.mp3/.flac etc. work too; the intro is not saved)
+# INTRO (default intro/hmm-furby.wav next to this script): played immediately to mask the startup
+#   delay while the first sentence is generated. INTRO= (empty) disables it.
+# INTRO_SPEED (default 0.5): playback speed of the intro, pitch preserved; 0.5 = twice as long.
+# BUFFER_MS (default 1000): audio queued before playback starts. MAX_CHARS (default 60): longest
+#   text segment; shorter segments start sooner and pause less, at a small cost to phrasing.
+# VOICE=name uses voices/<name>/reference.wav plus the transcript in reference.txt
+set -euo pipefail
+here="$(dirname "$(readlink -f "$0")")"
+out=""
+if [[ "${1:-}" == "--save" ]]; then out="$2"; shift 2; fi
+text="${*:-$(cat)}"
+buffer="${BUFFER_MS:-1000}"
+maxchars="${MAX_CHARS:-60}"
+intro="${INTRO-$here/intro/hmm-furby.wav}"
+intro_speed="${INTRO_SPEED:-0.5}"
+params=$(printf '{"stream":true,"chunked":true,"output_format":"pcm_s16le","segment_sentences":true,"sentence_pause_ms":150,"stream_start_buffer_ms":%d,"segment_max_chars":%d,"max_new_tokens":1024}' "$buffer" "$maxchars")
+
+extra=()
+if [[ -n "${VOICE:-}" ]]; then
+  vdir="$here/voices/${VOICE}"
+  [[ -f "$vdir/reference.wav" && -f "$vdir/reference.txt" ]] || { echo "No voice '${VOICE}' in $vdir" >&2; exit 1; }
+  REF="$vdir/reference.wav"
+  REF_TEXT="$(cat "$vdir/reference.txt")"
+fi
+[[ -n "${REF:-}" ]] && extra+=(--form "reference=@${REF}" --form-string "reference_text=${REF_TEXT:?set REF_TEXT to the transcript of REF}")
+
+# Optionally keep a copy of the generated speech.
+save() {
+  if [[ -n "$out" ]]; then
+    tee >(ffmpeg -nostdin -v error -y -f s16le -ar 44100 -ac 1 -i - "$out")
+  else
+    cat
+  fi
+}
+
+# Play the intro first, then the speech. The request is already running while the intro plays.
+play_intro_then_stream() {
+  if [[ -n "$intro" && -f "$intro" ]]; then
+    ffmpeg -nostdin -v error -i "$intro" -af "atempo=${intro_speed}" -f s16le -ar 44100 -ac 1 - || true
+  fi
+  cat
+}
+
+curl -sS -N -X POST "${S2_URL:-http://127.0.0.1:3030}/generate" \
+  --form-string "text=${text}" --form-string "params=${params}" "${extra[@]}" \
+  | save \
+  | play_intro_then_stream \
+  | aplay -q -t raw -f S16_LE -r 44100 -c 1 -

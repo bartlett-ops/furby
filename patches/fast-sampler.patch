@@ -1,0 +1,40 @@
+diff --git a/src/s2_sampler.cpp b/src/s2_sampler.cpp
+index fd400da..b688f34 100755
+--- a/src/s2_sampler.cpp
++++ b/src/s2_sampler.cpp
+@@ -48,13 +48,30 @@ int32_t sample_token(const float * logits, int32_t vocab_size, const SamplerPara
+         items.push_back({logits[i], i});
+     }
+ 
+-    std::sort(items.begin(), items.end(), [](const auto & a, const auto & b) {
+-        return a.first > b.first;
+-    });
+-
+     const int32_t k = params.top_k > 0 ? std::min(params.top_k, vocab_size) : vocab_size;
+     const float top_p = std::clamp(params.top_p, 0.0f, 1.0f);
+-    const std::vector<float> sorted_probs = softmax_from_sorted_logits(items);
++    const auto by_logit_desc = [](const auto & a, const auto & b) { return a.first > b.first; };
++
++    std::vector<float> sorted_probs;
++    if (k < vocab_size) {
++        // Only the top-k candidates can survive filtering: partially sort them and take the
++        // softmax normaliser over the whole vocabulary in one linear pass (same result as a
++        // full sort + full softmax, at a fraction of the cost on large vocabularies).
++        std::partial_sort(items.begin(), items.begin() + k, items.end(), by_logit_desc);
++        const float max_val = items.front().first;
++        float sum = 0.0f;
++        for (int32_t i = 0; i < vocab_size; ++i) {
++            sum += std::exp(logits[i] - max_val);
++        }
++        items.resize(k);
++        sorted_probs.resize(k);
++        for (int32_t i = 0; i < k; ++i) {
++            sorted_probs[i] = sum > 0.0f ? std::exp(items[i].first - max_val) / sum : 0.0f;
++        }
++    } else {
++        std::sort(items.begin(), items.end(), by_logit_desc);
++        sorted_probs = softmax_from_sorted_logits(items);
++    }
+ 
+     std::vector<std::pair<float, int32_t>> filtered;
+     filtered.reserve(k);
